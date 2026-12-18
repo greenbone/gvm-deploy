@@ -1,0 +1,54 @@
+{{/*
+SPDX-FileCopyrightText: 2026 Greenbone AG
+SPDX-License-Identifier: AGPL-3.0-only
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-redis-config
+data:
+  redis.conf: |
+    protected-mode yes
+    port 0
+    unixsocket /run/redis/redis.sock
+    unixsocketperm 770
+    databases 1025
+    save ""
+    appendonly no
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ .Release.Name }}-scanner
+  labels:
+    io.greenbone.lite.instance: {{ include "lite.instance" . | quote }}
+spec:
+  restartPolicy: Never
+  securityContext:
+    supplementalGroups: [999]
+  initContainers:
+    - name: prepare-sockets
+      image: {{ .Values.images.init }}
+      # Inherit the scanner image's gvm group on the private Unix socket.
+      command: [sh, -ec, 'chown 1000:1000 /run/redis /run/ospd; chmod 2770 /run/redis /run/ospd']
+      volumeMounts:
+        - {name: redis, mountPath: /run/redis}
+        - {name: ospd, mountPath: /run/ospd}
+  containers:
+    - name: scanner
+      image: {{ .Values.images.scanner }}
+      volumeMounts:
+        - {name: plugins, mountPath: /var/lib/openvas/plugins, readOnly: true}
+        - {name: notus, mountPath: /var/lib/notus, readOnly: true}
+        - {name: config, mountPath: /etc/redis, readOnly: true}
+        - {name: redis, mountPath: /run/redis}
+        - {name: ospd, mountPath: /run/ospd}
+  volumes:
+    - name: plugins
+      persistentVolumeClaim: {claimName: {{ .Release.Name }}-plugins}
+    - name: notus
+      persistentVolumeClaim: {claimName: {{ .Release.Name }}-notus}
+    - name: config
+      configMap: {name: {{ .Release.Name }}-redis-config}
+    - {name: redis, emptyDir: {}}
+    - {name: ospd, emptyDir: {}}

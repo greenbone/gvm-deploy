@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026 Greenbone AG
+# SPDX-License-Identifier: AGPL-3.0-only
+uiPort: 18080
+# Enable secureCookies when publishing via an HTTPS reverse proxy.
+# To omit the local database, supply a DNS name, not a URL or Kubernetes Service:
+# externalDatabase:
+#   verifiedTLS: true  # also override images.api with a tested TLS-capable digest
+#   host: db.example.org
+#   port: 5432
+#   user: gvmd
+#   database: gvmd

@@ -1,0 +1,6 @@
+# Do not package per-site settings or test fixtures.
+*.local.yaml
+*.override.yaml
+.env*
+secrets/
+tests/

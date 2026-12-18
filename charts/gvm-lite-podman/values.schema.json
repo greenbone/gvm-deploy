@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["uiPort", "secureCookies", "externalDatabase", "images"],
+  "properties": {
+    "uiPort": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+    "secureCookies": { "type": "boolean" },
+    "externalDatabase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "port", "user", "database"],
+      "properties": {
+        "verifiedTLS": { "type": "boolean" },
+        "host": {
+          "type": "string", "maxLength": 253,
+          "pattern": "^$|^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$",
+          "not": { "pattern": "\\.svc(\\.|$)" }
+        },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "user": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,62}$" },
+        "database": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,62}$" }
+      }
+    },
+    "images": {
+      "type": "object",
+      "required": ["postgres", "init", "feed", "scanner", "renderer", "api", "ui"],
+      "additionalProperties": false,
+      "patternProperties": {
+        "^(postgres|init|feed|scanner|renderer|api|ui)$": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]+(\\.[a-z0-9-]+)+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$"
+        }
+      }
+    }
+  }
+}

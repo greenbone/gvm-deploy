@@ -22,5 +22,26 @@ jobs:
       - name: Install helm-unittest
         run: helm plugin install https://github.com/helm-unittest/helm-unittest
 
+      - name: Install YAML parser for Podman contract checks
+        run: python3 -m pip install PyYAML==6.0.3
+
       - name: Unit tests
         run: make test
+
+  podman-runtime:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@v5.1.0
+        with:
+          version: v3.19.3
+      - name: Exercise Podman on a disposable host (no scans or live feeds)
+        run: |
+          python3 -m pip install PyYAML==6.0.3
+          podman --version
+          python3 scripts/test-podman-runtime.py --disposable-vm
