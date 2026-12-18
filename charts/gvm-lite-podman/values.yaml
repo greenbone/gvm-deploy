@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Greenbone AG
+# SPDX-License-Identifier: AGPL-3.0-only
+# Non-secret settings only. See README.md for the external Podman secret format.
+uiPort: 30080
+secureCookies: false
+# Empty host selects the bundled PostgreSQL pod. Remote hosts require verified TLS.
+externalDatabase:
+  verifiedTLS: false
+  host: ""
+  port: 5432
+  user: gvmd
+  database: gvmd
+# Public image manifests, not floating tags. Review and promote as a set.
+images:
+  postgres: docker.io/library/postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+  init: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+  feed: docker.io/ozgenm/feed-img@sha256:5a4e65376b927bb2b5af632fbc0b45a5651648842552f1af681c928ff6ddcae9
+  scanner: docker.io/ozgenm/scanner@sha256:efed6ab8cf146a1303668ff807b839e78e93859581a5cd17f7fb58af94f9bf8c
+  renderer: docker.io/ozgenm/gvmr-lite-rs@sha256:3fd95bf500c45ac645b58d3975cf3226b361513877d363757a3b51acbcd7f48c
+  api: docker.io/ozgenm/gvmd-lite@sha256:67313a87d178d5043439bcc12fc10ec4cf3bcd64e0cb250a6fa56f5aca7166c2
+  ui: docker.io/ozgenm/gsa-lite@sha256:c013d9e9d66ab691ea922ebed4c2d6595bc9484cedb8b359850215f77f5077df

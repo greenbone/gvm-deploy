@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Greenbone AG
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Offline contract tests: Kubernetes schema validation cannot catch ignored fields."""
+import copy
+import re
+import runpy
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+CHART = Path('charts/gvm-lite-podman')
+HELPER = 'scripts/lite-podman'
+RELEASE = 'blue'
+REMOTE = ['--set', 'externalDatabase.host=db.example.org,externalDatabase.verifiedTLS=true',
+          '--set-string', 'images.api=registry.example.org/manager@sha256:' + '1' * 64]
+
+
+def render(*extra, success=True):
+    result = subprocess.run(['helm', 'template', RELEASE, CHART, *extra], capture_output=True, text=True)
+    if success != (result.returncode == 0):
+        raise AssertionError(f'unexpected render result for {extra}: {result.stderr}')
+    return list(yaml.safe_load_all(result.stdout)) if success else []
+
+
+class Standalone(unittest.TestCase):
+    def fields(self, obj, allowed):
+        self.assertFalse(set(obj) - set(allowed.split()), obj)
+
+    def contract(self, docs):
+        ports = []
+        configs = {d['metadata']['name'] for d in docs if d['kind'] == 'ConfigMap'}
+        for d in docs:
+            self.assertNotIn('.svc', str(d))
+            self.assertEqual(d['apiVersion'], 'v1')
+            self.fields(d['metadata'], 'name labels')
+            self.assertTrue(d['metadata']['name'].startswith('blue-'))
+            if d['kind'] == 'ConfigMap':
+                self.fields(d, 'apiVersion kind metadata data')
+                continue
+            self.assertEqual(d['kind'], 'Pod')
+            self.fields(d, 'apiVersion kind metadata spec')
+            spec = d['spec']
+            self.fields(spec, 'containers initContainers volumes restartPolicy securityContext')
+            self.assertEqual(spec['restartPolicy'], 'Never')
+            self.fields(spec.get('securityContext', {}), 'supplementalGroups')
+            self.assertTrue(d['metadata']['labels']['io.greenbone.lite.instance'].startswith('blue-'))
+            for v in spec.get('volumes', []):
+                self.fields(v, 'name emptyDir persistentVolumeClaim configMap')
+                if 'persistentVolumeClaim' in v:
+                    self.fields(v['persistentVolumeClaim'], 'claimName')
+                    self.assertTrue(v['persistentVolumeClaim']['claimName'].startswith('blue-'))
+                if 'configMap' in v:
+                    self.fields(v['configMap'], 'name')
+                    self.assertIn(v['configMap']['name'], configs)
+            for c in spec['containers'] + spec.get('initContainers', []):
+                self.fields(c, 'name image command env volumeMounts ports securityContext')
+                self.assertRegex(c['image'], r'^[^/]+\.[^/]+/.+@sha256:[0-9a-f]{64}$')
+                self.fields(c.get('securityContext', {}), 'runAsUser runAsGroup allowPrivilegeEscalation')
+                for m in c.get('volumeMounts', []):
+                    self.fields(m, 'name mountPath readOnly')
+                    if c['name'] not in ('prepare-feed', 'feed') and m['name'] in ('gvm', 'notus', 'plugins'):
+                        self.assertTrue(m['readOnly'])
+                for v in c.get('env', []):
+                    self.fields(v, 'name value valueFrom')
+                    if re.search('PASSWORD|SECRET|ENCRYPTION_KEY', v['name']):
+                        self.assertNotIn('value', v)
+                        self.assertTrue(v['valueFrom']['secretKeyRef']['name'].startswith('blue-'))
+                ports.extend((c['name'], port['hostIP'], port['containerPort']) for port in c.get('ports', []))
+        self.assertEqual(ports, [('ui', '127.0.0.1', 80)])
+
+    def test_local_and_external(self):
+        for options, local in [([], True), (['-f', CHART / 'values-example.yaml'], True), (REMOTE, False)]:
+            docs = render(*options)
+            self.contract(docs)
+            pods = {d['metadata']['name']: d['spec'] for d in docs if d['kind'] == 'Pod'}
+            self.assertEqual(len(pods), 6 if local else 5)
+            self.assertEqual('blue-db' in pods, local)
+            self.assertEqual('blue-db-init' in str(docs), local)
+            env = {e['name']: e.get('value') for e in pods['blue-api']['containers'][0]['env']}
+            self.assertEqual(env['DB_HOST'], 'blue-db' if local else 'db.example.org')
+            if not local:
+                self.assertEqual(env['DB_SSLMODE'], 'verify-full')
+                self.assertEqual(env['DB_SSLROOTCERT'], 'system')
+
+    def test_reject_unsupported_inputs(self):
+        for value in ('externalDatabase.host=db.svc.cluster.local', 'externalDatabase.host=db.example.org',
+                      'externalDatabase.host=db.example.org,externalDatabase.verifiedTLS=true',
+                      'uiPort=80', 'uiPort=65536', 'images.feed=feed:latest', 'password=plaintext'):
+            with self.subTest(value=value):
+                render('--set', value, success=False)
+
+    def test_negative_controls(self):
+        docs = render()
+        for bad in ({'hostNetwork': True}, {'serviceAccountName': 'cluster'}, {'dnsPolicy': 'ClusterFirst'}):
+            altered = copy.deepcopy(docs)
+            next(d['spec'] for d in altered if d['kind'] == 'Pod').update(bad)
+            with self.assertRaises(AssertionError):
+                self.contract(altered)
+
+    def test_malformed_secret_is_redacted(self):
+        helper = runpy.run_path(HELPER)
+        pods = {d['metadata']['name']: d for d in render() if d['kind'] == 'Pod'}
+        responses = [SimpleNamespace(stdout='bridge true'), SimpleNamespace(returncode=0),
+                     SimpleNamespace(stdout='{"stringData":{"unexpected":"SENSITIVE"}}')]
+        with patch.dict(helper['preflight'].__globals__, podman=Mock(side_effect=responses)):
+            with self.assertRaisesRegex(ValueError, '^invalid or incomplete stringData in blue-api-keys$'):
+                helper['preflight']('blue-net', pods)
+
+    def test_retry_ownership_and_shutdown(self):
+        helper = runpy.run_path(HELPER)
+        with tempfile.TemporaryDirectory() as tmp:
+            render('--output-dir', tmp)
+            path = Path(tmp) / CHART.name / 'templates'
+            release, files, pods = helper['load'](path)
+            instance = pods['db']['metadata']['labels'][helper['LABEL']]
+            seen = []
+
+            def podman(*args, **kwargs):
+                if args[:2] == ('pod', 'exists'):
+                    return SimpleNamespace(returncode=0 if args[-1] in ('blue-db', 'blue-feed') else 1)
+                if args[:2] == ('pod', 'inspect'):
+                    return SimpleNamespace(stdout=instance)
+                seen.append(args)
+
+            def run(action):
+                def noop(*args):
+                    pass
+
+                with patch('sys.argv', [HELPER, action, str(path)]), patch.dict(
+                        helper['main'].__globals__, podman=podman, require_local=noop, preflight=noop, ready=noop):
+                    helper['main']()
+
+            run('up')
+            self.assertEqual(seen, [('kube', 'play', '--network', release + '-net', files[r])
+                                    for r in ('scanner', 'renderer', 'api', 'ui')])
+            seen.clear()
+            run('down')
+            self.assertEqual(seen, [('kube', 'down', files[r]) for r in ('feed', 'db')])
+            seen.clear()
+            instance = 'unrelated'
+            with self.assertRaisesRegex(ValueError, 'different deployment'):
+                run('down')
+            self.assertFalse(seen)
+
+    def test_stale_local_db_render(self):
+        helper = runpy.run_path(HELPER)
+        with tempfile.TemporaryDirectory() as tmp:
+            render('--output-dir', tmp)
+            render(*REMOTE, '--output-dir', tmp)
+            with self.assertRaisesRegex(ValueError, 'mixed configuration|inconsistent DB mode'):
+                helper['load'](Path(tmp) / CHART.name / 'templates')
+
+    def test_file_layout_and_quadlets(self):
+        for args, count in [([], 6), (REMOTE, 5)]:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                render(*args, '--output-dir', root)
+                manifests = root / CHART.name / 'templates'
+                units = root / 'units'
+                subprocess.run([HELPER, 'quadlet', manifests, '--output', units], check=True)
+                self.assertEqual(len(list(units.glob('*.kube'))), count)
+                api = (units / 'blue-api.kube').read_text()
+                self.assertEqual('blue-db.service' in api, count == 6)
+                self.assertIn('KubeDownForce=false', api)
+                self.assertIn('Network=blue-net', api)
+                self.assertIn('ExecStartPost=', api)
+                self.assertIn('After=blue-api.service', (units / 'blue-ui.kube').read_text())
+
+
+if __name__ == '__main__':
+    unittest.main()

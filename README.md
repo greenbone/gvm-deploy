@@ -1,5 +1,9 @@
 # gvm-lite-stack
 
+**Single Linux host without Kubernetes?** Use the separate
+[Podman chart and runbook](charts/gvm-lite-podman/README.md) with `helm template` and `podman kube play`.
+The instructions below deploy the Kubernetes chart.
+
 Helm chart that deploys a lightweight Greenbone stack on Kubernetes:
 
 * **gvmd-lite** (API)
@@ -23,6 +27,8 @@ Helm chart that deploys a lightweight Greenbone stack on Kubernetes:
     * Install: `helm plugin install https://github.com/helm-unittest/helm-unittest`
     * Verify: `helm plugin list | grep unittest`
 
+* **Python 3.10+ with PyYAML** (`python3 -m pip install PyYAML==6.0.3`) for the Podman contract tests in `make test`.
+
 ### Recommended
 
 * **kubeconform** (validates rendered manifests against Kubernetes schemas)
@@ -45,7 +51,8 @@ Helm chart that deploys a lightweight Greenbone stack on Kubernetes:
 
 This repository uses a Makefile to keep common actions consistent locally and in CI.
 
-> Chart location: `charts/gvm-lite-stack`
+> `make lint`, `make test` and `make validate` cover both charts. Run `helm dependency build charts/gvm-lite-stack` first.
+> The Kubernetes-only `make render` and coverage commands use `charts/gvm-lite-stack`.
 
 ### Format non-template YAML only
 

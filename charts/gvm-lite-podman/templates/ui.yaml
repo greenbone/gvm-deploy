@@ -1,0 +1,24 @@
+{{/*
+SPDX-FileCopyrightText: 2026 Greenbone AG
+SPDX-License-Identifier: AGPL-3.0-only
+*/}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ .Release.Name }}-ui
+  labels:
+    io.greenbone.lite.instance: {{ include "lite.instance" . | quote }}
+spec:
+  restartPolicy: Never
+  containers:
+    - name: ui
+      image: {{ .Values.images.ui }}
+      env:
+        - {name: BACKEND_ORIGIN, value: "http://{{ .Release.Name }}-api:8082"}
+        - {name: BACKEND_HOST, value: ""}
+        - {name: AUTH_BASE_PATH, value: /auth}
+        - {name: API_BASE_PATH, value: /api/v1}
+      ports:
+        - containerPort: 80
+          hostIP: 127.0.0.1
+          hostPort: {{ .Values.uiPort }}
