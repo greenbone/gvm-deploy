@@ -29,8 +29,8 @@ def test(root):
     run('helm', 'template', name, 'charts/gvm-lite-podman', '--output-dir', root)
     manifests = root / 'gvm-lite-podman' / 'templates'
     db = manifests / 'postgres.yaml'
-    feed = yaml.safe_load((manifests / 'feed.yaml').read_text())
-    busybox = feed['spec']['initContainers'][0]['image']
+    pod, = [doc for doc in yaml.safe_load_all(db.read_text()) if doc['kind'] == 'Pod']
+    postgres = pod['spec']['containers'][0]['image']
     run('podman', 'network', 'create', network)
     expect_error([helper, 'preflight', manifests], 'missing Podman secret')
     for suffix, keys in [('db-password', ['DB_PASSWORD']), ('postgres', ['POSTGRES_PASSWORD']),
@@ -43,8 +43,7 @@ def test(root):
     expect_error([*ready, 'db', '--timeout', '1'], name + '-db not ready')
     expect_error([*ready, 'feed', '--timeout', '1'], name + '-feed not ready')
 
-    # Only use the official PostgreSQL and BusyBox images. Verify the actual SQL
-    # projection, credentials, pod DNS, and the distinction between down and purge.
+    # Verify SQL projection and credentials separately from network reachability.
     def sql(query):
         return run('podman', 'exec', name + '-db-db', 'sh', '-ec',
                    'export PGPASSWORD="$LITE_DB_PASSWORD"; '
@@ -54,7 +53,11 @@ def test(root):
     for cycle in range(2):
         run('podman', 'kube', 'play', '--network', network, db)
         run(*ready, 'db', '--timeout', '90')
-        run('podman', 'run', '--rm', '--network', network, busybox, 'nslookup', name + '-db')
+        # Probe the short name as an application would. BusyBox nslookup can
+        # report failure for a runner search suffix after a successful answer.
+        run('podman', 'run', '--rm', '--pull=never', '--network', network,
+            '--entrypoint', 'pg_isready', postgres, '-h', name + '-db',
+            '-p', '5432', '-U', 'gvmd', '-d', 'gvmd', '-t', '5')
         if sql('SELECT rolsuper FROM pg_roles WHERE rolname=current_user') != 'f':
             raise RuntimeError('API must not own a PostgreSQL superuser')
         if not cycle:
