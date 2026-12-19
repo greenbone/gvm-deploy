@@ -22,6 +22,7 @@ DEPENDENCIES = {'scanner': ['feed'], 'renderer': ['feed'],
                 'api': ['db', 'scanner', 'renderer'], 'ui': ['api']}
 LABEL = 'io.greenbone.lite.instance'
 API_PATH = '/api/public/documentation/index.html'
+MAX_VTS_BYTES = 32 * 1024 * 1024
 
 
 def podman(*args, timeout=600, capture=False, check=True):
@@ -138,11 +139,28 @@ def probe(role, release, network, pods):
         return ['exec', name, 'sh', '-ec', 'wget -qO /dev/null http://127.0.0.1/healthz && '
                 f'wget -qO /dev/null http://127.0.0.1{API_PATH}']
     # Probe through pod DNS. Do not assume that the service images include a shell or curl.
-    target = {'scanner': '3001/health/ready', 'renderer': '8084/health/ready',
-              'api': '8082' + API_PATH}[role]
     busybox = pods['feed']['spec']['initContainers'][0]['image']
-    return ['run', '--pull=never', '--rm', '--network', network, '--cap-drop=all',
-            busybox, 'wget', '-T', '4', '-qO', '/dev/null', f'http://{release}-{role}:{target}']
+    client = ['run', '--pull=never', '--rm', '--network', network, '--cap-drop=all', busybox]
+    if role == 'scanner':
+        # A healthy HTTP listener can still return 503 or an empty VT catalog.
+        # Limit stdout even if a broken endpoint never finishes the response.
+        return [*client, 'sh', '-ec', '''
+            set -o pipefail
+            wget -T 4 -qO /dev/null "$1/health/ready"
+            wget -T 8 -qO - "$1/vts" | head -c "$2"
+        ''', 'check-scanner', f'http://{release}-scanner:3001', str(MAX_VTS_BYTES + 1)]
+    target = {'renderer': '8084/health/ready', 'api': '8082' + API_PATH}[role]
+    return [*client, 'wget', '-T', '4', '-qO', '/dev/null', f'http://{release}-{role}:{target}']
+
+
+def populated_vts(body):
+    if len(body) > MAX_VTS_BYTES:
+        return False
+    try:
+        ids = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(ids, list) and bool(ids) and all(isinstance(i, str) and i.strip() for i in ids)
 
 
 def ready(role, release, network, pods, seconds):
@@ -152,8 +170,9 @@ def ready(role, release, network, pods, seconds):
     while time.monotonic() < deadline:
         try:
             result = subprocess.run(command, timeout=min(15, max(0.1, deadline - time.monotonic())),
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if result.returncode == 0:
+                                    stdout=subprocess.PIPE if role == 'scanner' else subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            if result.returncode == 0 and (role != 'scanner' or populated_vts(result.stdout)):
                 return
         except subprocess.TimeoutExpired:
             pass

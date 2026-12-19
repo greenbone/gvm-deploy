@@ -21,8 +21,8 @@ REMOTE = ['--set', 'externalDatabase.host=db.example.org,externalDatabase.verifi
           '--set-string', 'images.api=registry.example.org/manager@sha256:' + '1' * 64]
 
 
-def render(*extra, success=True):
-    result = subprocess.run(['helm', 'template', RELEASE, CHART, *extra], capture_output=True, text=True)
+def render(*extra, success=True, release=RELEASE):
+    result = subprocess.run(['helm', 'template', release, CHART, *extra], capture_output=True, text=True)
     if success != (result.returncode == 0):
         raise AssertionError(f'unexpected render result for {extra}: {result.stderr}')
     return list(yaml.safe_load_all(result.stdout)) if success else []
@@ -87,6 +87,63 @@ class Standalone(unittest.TestCase):
             if not local:
                 self.assertEqual(env['DB_SSLMODE'], 'verify-full')
                 self.assertEqual(env['DB_SSLROOTCERT'], 'system')
+
+    def test_scanner_storage_and_entrypoint(self):
+        names = set()
+        for release in ('blue', 'green'):
+            config, pod = render('--show-only', 'templates/scanner.yaml', release=release)
+            spec = pod['spec']
+            volumes = {v['name']: v for v in spec['volumes']}
+            expected = {f'/run/{d}': f'{release}-{d}-runtime' for d in ('redis', 'ospd')}
+            self.assertEqual({k for k, v in volumes.items() if 'emptyDir' in v}, set(expected.values()))
+            config_name = volumes['config']['configMap']['name']
+            self.assertEqual(config_name, config['metadata']['name'])
+            self.assertTrue(config_name.startswith(release + '-'))
+            for name in [config_name, *expected.values()]:
+                self.assertNotIn(name, names)
+                names.add(name)
+            for container in spec['initContainers'] + spec['containers']:
+                mounts = {m['mountPath']: m['name'] for m in container['volumeMounts']}
+                self.assertEqual({path: mounts[path] for path in expected}, expected)
+            self.assertIn('unixsocketperm 770', config['data']['redis.conf'].splitlines())
+            self.assertEqual(config['data']['scanner-start.sh'], (CHART / 'files/scanner-start.sh').read_text())
+            self.assertEqual(spec['containers'][0]['command'][:3],
+                             ['/bin/bash', '/etc/redis/scanner-start.sh', 'openvasd'])
+        config, pod = render('--show-only', 'templates/scanner.yaml', '--set-string',
+                             'images.scanner=registry.example.org/custom@sha256:' + '2' * 64)
+        self.assertNotIn('command', pod['spec']['containers'][0])
+        self.assertNotIn('scanner-start.sh', config['data'])
+
+    def test_scanner_readiness(self):
+        helper = runpy.run_path(HELPER)
+        pods = {d['metadata']['name'][5:]: d for d in render() if d['kind'] == 'Pod'}
+        cmd = helper['probe']('scanner', RELEASE, 'blue-net', pods)
+        self.assertIn('--cap-drop=all', cmd)
+        self.assertEqual(cmd[-2], 'http://blue-scanner:3001')
+        # Exercise the actual shell pipeline: a failed wget must not be hidden by head.
+        script = cmd[cmd.index('-ec') + 1]
+        for health, vts, body, ok in [(1, 0, '["1.2.3"]', False), (0, 1, '["1.2.3"]', False),
+                                      (0, 0, '[]', False), (0, 0, '<html>', False),
+                                      (0, 0, '{}', False), (0, 0, '[null]', False),
+                                      (0, 0, '[" "]', False), (0, 0, '["1.2.3"]', True)]:
+            with self.subTest(health=health, vts=vts, body=body):
+                mock = '''wget() {
+                    case "${!#}" in
+                        http://blue-scanner:3001/health/ready) return "$health" ;;
+                        http://blue-scanner:3001/vts) echo "$body"; return "$vts" ;;
+                        *) return 2 ;;
+                    esac
+                }
+                '''
+                result = subprocess.run(['bash', '-ec', mock + script, *cmd[-3:]], capture_output=True,
+                                        env=dict(health=str(health), vts=str(vts), body=body))
+                clock = Mock(side_effect=[0, 0, 0, 1, 1])
+                with patch('subprocess.run', return_value=result), patch('time.monotonic', clock):
+                    if ok:
+                        helper['ready']('scanner', RELEASE, 'blue-net', pods, 1)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'blue-scanner not ready'):
+                            helper['ready']('scanner', RELEASE, 'blue-net', pods, 1)
 
     def test_reject_unsupported_inputs(self):
         for value in ('externalDatabase.host=db.svc.cluster.local', 'externalDatabase.host=db.example.org',

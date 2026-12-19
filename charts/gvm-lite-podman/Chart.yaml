@@ -4,6 +4,6 @@ apiVersion: v2
 name: gvm-lite-podman
 description: Local manifests for a single-host Lite deployment with podman kube play
 type: application
-version: 0.1.0
+version: 0.1.1
 annotations:
   licenses: AGPL-3.0-only

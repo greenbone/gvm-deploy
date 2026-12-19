@@ -5,9 +5,9 @@ Each saved file contains one Pod and, where needed, its ConfigMap. Use the same 
 with Quadlet, not both at once. For a cluster use [gvm-lite-stack](../../README.md) instead.
 
 **Validation status:** experimental. Target Linux x86-64, local Podman ≥5.4.2 with Netavark and Aardvark DNS,
-Helm 3.19.3, Python ≥3.10 and PyYAML 6.0.3. The runtime CI fixture exercises PostgreSQL and DNS, not the full
-application. Neither rootless nor rootful scanner operation is certified by the fixture. Complete the acceptance
-checks below with your actual image set, network, storage and SELinux policy before using real data.
+Helm 3.19.3, Python ≥3.10 and PyYAML 6.0.3. The runtime CI fixture exercises PostgreSQL, DNS, private Redis and
+synthetic readiness responses, not the full application. This does not certify rootless or rootful scanner operation.
+Complete the acceptance checks below with your image set, network, storage and SELinux policy before using real data.
 
 ## 1. Prepare a host
 
@@ -91,9 +91,10 @@ curl -fsS http://127.0.0.1:18080/healthz
 
 `up` runs `podman kube play --network lite-net "$files/postgres.yaml"` for the local DB, then plays `feed.yaml`,
 `scanner.yaml`, `renderer.yaml`, `api.yaml` and `ui.yaml` in order. It checks a TCP login as the DB owner, the feed
-marker plus readable data as UID 100 / GID 999, both internal `/health/ready` endpoints, the API documentation
-endpoint after a successful migration, and the UI proxy to that endpoint. The API can fall back to the scanner
-when optional VT metadata is absent. The timeout applies **per stage**; initial sync can take considerably longer.
+marker plus readable data as UID 100 / GID 999, both internal `/health/ready` endpoints, a nonempty scanner
+`/vts` JSON list of string IDs (32 MiB maximum), the API documentation after a successful migration, and the UI
+proxy to that endpoint. The API can fall back to the scanner when optional VT metadata is absent. The timeout
+applies **per stage**; initial sync can take considerably longer.
 A missing secret, an unavailable dependency or a failed migration must not advance startup.
 
 Check `podman logs lite-<role>-<role>` for a failed stage. After a slow sync, repeat `up` with the same files to
@@ -111,8 +112,23 @@ restore it rather than assuming the image will rerun its init scripts. Never del
 - Named volumes are created on first use. `lite-postgres-data` and `lite-exports` are durable. Only feed sync writes
   `lite-plugins`, `lite-notus` and `lite-gvm`. Consumers mount them read-only with group 999. Initialization uses
   container root to prepare ownership; the API runs as UID 100, renderer as 10001. The renderer work directory is
-  disposable. Redis has no TCP listener; its config is a directory projection, sockets are pod-local. Do not
-  disable SELinux or relabel arbitrary host directories to resolve a mount error.
+  disposable. Do not disable SELinux or relabel arbitrary host directories to resolve a mount error.
+
+### Scanner startup and isolation
+
+Podman can turn `emptyDir` names into shared local volumes, even on different networks. The Redis and OSPD
+mounts are therefore named `<release>-redis-runtime` and `<release>-ospd-runtime`. Never share them with
+another installation or test. Redis has no TCP listener or persistent database. The pinned image's
+[compatibility entrypoint](files/scanner-start.sh) starts Redis as `gvm` (1000:1000) and requires a successful
+socket PING as that user before launching the service. The scanner image requests file capabilities outside
+the rootless bounding set. The entrypoint removes only that known pair in the container's writable layer;
+it grants no capabilities. Readiness verifies catalog availability, not a completed scan or raw packet support.
+
+This override applies only to the pinned digest (including mirrors). A different digest keeps its own
+entrypoint and must supply compatible rootless startup, socket permissions and HTTP endpoints. Prefer an
+image with native support and retire the workaround when changing the pin. On upgrade from 0.1.0, stop
+with the **old** saved render, then use a fresh render and matching helper. Existing pods do not change
+mounts in place. Do not delete or reuse the old unscoped `redis` or `ospd` volumes: another pod may own them.
 
 ## Optional boot supervision
 
@@ -151,8 +167,10 @@ reload and restart. If a dependency times out, recover it and restart `lite-ui.s
 ## Acceptance on a disposable Linux VM
 
 `make check` covers both charts. `python3 scripts/test-podman-runtime.py --disposable-vm` tests the actual
-PostgreSQL render, DNS, secrets, readiness failure and persistence. It intentionally leaves disposable state;
-discard the VM. For a release, also record versions and results of these checks with real images:
+PostgreSQL render, DNS, secrets and persistence. It also probes synthetic HTTP responses and runs two
+networkless Redis fixtures with the pinned image and chart entrypoint, substituting a test process for
+`openvasd` and omitting feed mounts. It recreates one while checking the other. Discard the VM and all
+fixture state. For a release, also record versions and results of these checks with real images:
 
 - [ ] Start from an empty host with SELinux enforcing. Verify only loopback UI is published, login works, the
       feed is readable, scanner health succeeds without a cluster token and a fixture report renders. No live scan is needed.
