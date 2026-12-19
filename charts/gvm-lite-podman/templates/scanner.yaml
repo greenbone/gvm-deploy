@@ -2,11 +2,17 @@
 SPDX-FileCopyrightText: 2026 Greenbone AG
 SPDX-License-Identifier: AGPL-3.0-only
 */}}
+{{- $compat := hasSuffix "@sha256:efed6ab8cf146a1303668ff807b839e78e93859581a5cd17f7fb58af94f9bf8c" .Values.images.scanner -}}
+{{- $config := printf "%s-scanner-%s" .Release.Name (print .Chart.Version (.Files.Get "files/scanner-start.sh") | sha256sum | trunc 10) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ .Release.Name }}-redis-config
+  name: {{ $config }}
 data:
+  {{- if $compat }}
+  scanner-start.sh: |
+    {{- .Files.Get "files/scanner-start.sh" | nindent 4 }}
+  {{- end }}
   redis.conf: |
     protected-mode yes
     port 0
@@ -21,7 +27,7 @@ kind: Pod
 metadata:
   name: {{ .Release.Name }}-scanner
   labels:
-    io.greenbone.lite.instance: {{ include "lite.instance" . | quote }}
+    {{- include "lite.podLabels" . | nindent 4 }}
 spec:
   restartPolicy: Never
   securityContext:
@@ -29,26 +35,29 @@ spec:
   initContainers:
     - name: prepare-sockets
       image: {{ .Values.images.init }}
-      # Inherit the scanner image's gvm group on the private Unix socket.
-      command: [sh, -ec, 'chown 1000:1000 /run/redis /run/ospd; chmod 2770 /run/redis /run/ospd']
+      # Podman can retain these directories across recreations.
+      command: [sh, -ec, 'chown 1000:1000 /run/redis /run/ospd; chmod 0750 /run/redis /run/ospd']
       volumeMounts:
-        - {name: redis, mountPath: /run/redis}
-        - {name: ospd, mountPath: /run/ospd}
+        - {name: {{ .Release.Name }}-redis-runtime, mountPath: /run/redis}
+        - {name: {{ .Release.Name }}-ospd-runtime, mountPath: /run/ospd}
   containers:
     - name: scanner
       image: {{ .Values.images.scanner }}
+      {{- if $compat }}
+      command: [/bin/bash, /etc/redis/scanner-start.sh, openvasd, --config, /etc/openvasd/openvasd.toml]
+      {{- end }}
       volumeMounts:
         - {name: plugins, mountPath: /var/lib/openvas/plugins, readOnly: true}
         - {name: notus, mountPath: /var/lib/notus, readOnly: true}
         - {name: config, mountPath: /etc/redis, readOnly: true}
-        - {name: redis, mountPath: /run/redis}
-        - {name: ospd, mountPath: /run/ospd}
+        - {name: {{ .Release.Name }}-redis-runtime, mountPath: /run/redis}
+        - {name: {{ .Release.Name }}-ospd-runtime, mountPath: /run/ospd}
   volumes:
     - name: plugins
       persistentVolumeClaim: {claimName: {{ .Release.Name }}-plugins}
     - name: notus
       persistentVolumeClaim: {claimName: {{ .Release.Name }}-notus}
     - name: config
-      configMap: {name: {{ .Release.Name }}-redis-config}
-    - {name: redis, emptyDir: {}}
-    - {name: ospd, emptyDir: {}}
+      configMap: {name: {{ $config }}}
+    - {name: {{ .Release.Name }}-redis-runtime, emptyDir: {}}
+    - {name: {{ .Release.Name }}-ospd-runtime, emptyDir: {}}

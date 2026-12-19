@@ -40,8 +40,11 @@ jobs:
       - uses: azure/setup-helm@v5.1.0
         with:
           version: v3.19.3
-      - name: Exercise Podman on a disposable host (no scans or live feeds)
+      - name: Exercise rootful Podman on a disposable host (no scans or live feeds)
         run: |
-          python3 -m pip install PyYAML==6.0.3
-          podman --version
-          python3 scripts/test-podman-runtime.py --disposable-vm
+          venv="$RUNNER_TEMP/podman-smoke-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/python3" -m pip install PyYAML==6.0.3
+          helm_dir="$(dirname "$(command -v helm)")"
+          sudo -- env "PATH=$venv/bin:$helm_dir:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            "$venv/bin/python3" scripts/test-podman-runtime.py --disposable-vm

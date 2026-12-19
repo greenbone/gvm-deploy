@@ -2,8 +2,9 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
-  "required": ["uiPort", "secureCookies", "externalDatabase", "images"],
+  "required": ["runtimeMode", "uiPort", "secureCookies", "externalDatabase", "images"],
   "properties": {
+    "runtimeMode": { "type": "string", "enum": ["rootless", "rootful"] },
     "uiPort": { "type": "integer", "minimum": 1024, "maximum": 65535 },
     "secureCookies": { "type": "boolean" },
     "externalDatabase": {

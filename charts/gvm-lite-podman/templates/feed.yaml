@@ -7,7 +7,7 @@ kind: Pod
 metadata:
   name: {{ .Release.Name }}-feed
   labels:
-    io.greenbone.lite.instance: {{ include "lite.instance" . | quote }}
+    {{- include "lite.podLabels" . | nindent 4 }}
 spec:
   restartPolicy: Never
   initContainers:
