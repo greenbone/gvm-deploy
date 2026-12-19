@@ -14,6 +14,11 @@ SPDX-License-Identifier: AGPL-3.0-only
 {{- printf "%s-%s-%s" .Release.Name .Chart.Version (toJson .Values | sha256sum | trunc 16) -}}
 {{- end -}}
 
+{{- define "lite.podLabels" -}}
+io.greenbone.lite.instance: {{ include "lite.instance" . | quote }}
+io.greenbone.lite.runtime: {{ .Values.runtimeMode | quote }}
+{{- end -}}
+
 {{/* Shared read-only feed view. Only the feed pod owns the write side. */}}
 {{- define "lite.feedVolumes" -}}
 - name: plugins

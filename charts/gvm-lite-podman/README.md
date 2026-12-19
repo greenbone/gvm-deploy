@@ -5,16 +5,35 @@ Each saved file contains one Pod and, where needed, its ConfigMap. Use the same 
 with Quadlet, not both at once. For a cluster use [gvm-lite-stack](../../README.md) instead.
 
 **Validation status:** experimental. Target Linux x86-64, local Podman ≥5.4.2 with Netavark and Aardvark DNS,
-Helm 3.19.3, Python ≥3.10 and PyYAML 6.0.3. The runtime CI fixture exercises PostgreSQL, DNS, private Redis and
+Helm 3.19.3, Python ≥3.10 and PyYAML 6.0.3. The rootful runtime CI fixture exercises PostgreSQL, DNS, private Redis and
 synthetic readiness responses, not the full application. This does not certify rootless or rootful scanner operation.
 Complete the acceptance checks below with your image set, network, storage and SELinux policy before using real data.
 
 ## 1. Prepare a host
 
-Use a dedicated, unprivileged account with subordinate UID/GID ranges and a local container store. Keep the
-same account, rootless mode and storage for the entire lifecycle. Do not use a remote Podman socket. Install
-PyYAML for the interpreter used by `scripts/lite-podman`, including under systemd. Provide sufficient local disk
-for PostgreSQL, feeds and exports, and approved registry and feed access. All examples start at the repository root.
+The chart defaults to `runtimeMode: rootful`. For the examples below, enter an administrator shell (for
+example, `sudo -i` on an authorized host), then change to a trusted, administrator-owned checkout. Run
+Podman, secret creation and the helper from that same local rootful context for the **entire release**.
+Do not use a remote Podman socket. Install PyYAML for the helper's interpreter, including under systemd.
+Provide sufficient local disk for PostgreSQL, feeds and exports.
+
+To retain an existing rootless installation, set `runtimeMode: rootless` in `site.yaml` before rendering and
+use the same dedicated unprivileged account with subordinate UID/GID ranges, without `sudo`.
+
+The runtime setting is a **guard**, not an elevation mechanism. Helm only renders labels. The matching `lite-podman`
+helper checks the local engine's reported mode before looking up pods, touching secrets, starting, checking
+readiness or stopping a release. Mixed or missing labels fail closed. Direct Podman commands bypass the
+helper. Older renders without runtime labels require their original saved helper, including for shutdown.
+Changing modes is a separate migration: identically named networks, secrets and volumes in different stores
+are not the same resources. Back up the database, exports and credentials (including the original encryption
+key), stop the old release with its matching helper, and recreate the network and secrets and restore the data
+in the new store. Never assume an empty store means a previous installation has been removed.
+
+A rootful context is not `privileged: true`. No container permissions, users, networks or commands change
+between profiles. Keep rootful helpers, manifests, units and all parent directories under administrator
+control and protected from writes by unprivileged users. Do not trust a render from a user-writable location.
+The existing scanner compatibility entrypoint is unchanged. Passing the runtime guard and catalog check
+does **not** establish host coverage, scanner feature support or availability of optional dependencies.
 
 Review [the pinned image set](values.yaml) and its provenance before starting. The default snapshots of the
 repositories used by the Kubernetes chart are **not** a claim of current production support. The API and UI
@@ -28,6 +47,12 @@ chart=charts/gvm-lite-podman
 ctl=./scripts/lite-podman
 release=lite
 out="$HOME/lite-releases/v1"
+podman info --format '{{.Host.ServiceIsRemote}} {{.Host.NetworkBackend}} {{.Host.Security.Rootless}}'
+```
+
+Confirm `false netavark false` for the default rootful deployment (or `false netavark true` for explicit rootless).
+
+```sh
 mkdir -p "$HOME/lite-releases"
 mkdir "$out"  # new, empty directory for each version
 cp "$chart/values-example.yaml" "$out/site.yaml"
@@ -125,28 +150,33 @@ the rootless bounding set. The entrypoint removes only that known pair in the co
 it grants no capabilities. Readiness verifies catalog availability, not a completed scan or raw packet support.
 
 This override applies only to the pinned digest (including mirrors). A different digest keeps its own
-entrypoint and must supply compatible rootless startup, socket permissions and HTTP endpoints. Prefer an
-image with native support and retire the workaround when changing the pin. On upgrade from 0.1.0, stop
+entrypoint and must supply compatible startup, socket permissions and HTTP endpoints for the selected runtime.
+Prefer an image with native support and retire the workaround when changing the pin. On upgrade from 0.1.0, stop
 with the **old** saved render, then use a fresh render and matching helper. Existing pods do not change
 mounts in place. Do not delete or reuse the old unscoped `redis` or `ospd` volumes: another pod may own them.
 
 ## Optional boot supervision
 
-First stop manual pods with `"$ctl" down "$files"`. For a **new** user installation with no colliding unit names,
-keep the helper and render at stable absolute paths. Install only the reviewed units; Quadlet uses `--replace`.
+Unit generation is offline. Each generated unit checks the saved runtime mode at startup via `ExecStartPre`.
+
+First stop manual pods with `"$ctl" down "$files"`. For a **new** installation with no colliding unit names,
+keep the helper and render at stable absolute paths. For rootful Podman, use system Quadlet units and keep the
+helper, render and unit paths administrator-owned. Install only reviewed units; Quadlet uses `--replace`.
 
 ```sh
 "$ctl" quadlet "$files" --output "$out/units" --timeout 1800
-mkdir -p "$HOME/.config/containers/systemd"
-cp -n "$out/units/"*.kube "$HOME/.config/containers/systemd/"
-systemctl --user daemon-reload
-systemctl --user start lite-ui.service
-systemctl --user status lite-ui.service
+mkdir -p /etc/containers/systemd
+cp -n "$out/units/"*.kube /etc/containers/systemd/
+systemctl daemon-reload
+systemctl start lite-ui.service
+systemctl status lite-ui.service
 ```
 
+For an explicit rootless deployment instead, install into `$HOME/.config/containers/systemd/` and use
+`systemctl --user`. Ask the administrator about user lingering if startup before login is required.
+
 Each unit uses the local bridge, orders dependencies and runs the same bounded checks in `ExecStartPost`.
-Pod restart policy is `Never`; systemd owns restarts. `[Install]` pulls units into the user default target. Ask
-the host administrator to enable user lingering if startup before login is required. Stop the release's units
+Pod restart policy is `Never`; systemd owns restarts. `[Install]` pulls units into the default target. Stop the release's units
 before changing them. Back up the old set, replace only those files (including retiring any obsolete DB unit),
 reload and restart. If a dependency times out, recover it and restart `lite-ui.service` to pull its dependencies in.
 
@@ -166,7 +196,8 @@ reload and restart. If a dependency times out, recover it and restart `lite-ui.s
 
 ## Acceptance on a disposable Linux VM
 
-`make check` covers both charts. `python3 scripts/test-podman-runtime.py --disposable-vm` tests the actual
+`make check` covers both charts. Run `python3 scripts/test-podman-runtime.py --disposable-vm` as root on the
+disposable VM. It tests the actual
 PostgreSQL render, DNS, secrets and persistence. It also probes synthetic HTTP responses and runs two
 networkless Redis fixtures with the pinned image and chart entrypoint, substituting a test process for
 `openvasd` and omitting feed mounts. It recreates one while checking the other. Discard the VM and all

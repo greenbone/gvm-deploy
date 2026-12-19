@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Greenbone AG
 # SPDX-License-Identifier: AGPL-3.0-only
 # Non-secret settings only. See README.md for the external Podman secret format.
+# Required Podman context for all pods. This does not switch users or grant privileges.
+runtimeMode: rootful
 uiPort: 30080
 secureCookies: false
 # Empty host selects the bundled PostgreSQL pod. Remote hosts require verified TLS.

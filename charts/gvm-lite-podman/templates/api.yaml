@@ -11,7 +11,7 @@ kind: Pod
 metadata:
   name: {{ include "lite.release" . }}-api
   labels:
-    io.greenbone.lite.instance: {{ include "lite.instance" . | quote }}
+    {{- include "lite.podLabels" . | nindent 4 }}
 spec:
   restartPolicy: Never
   initContainers:
