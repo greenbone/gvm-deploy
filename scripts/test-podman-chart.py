@@ -17,6 +17,7 @@ import yaml
 CHART = Path('charts/gvm-lite-podman')
 HELPER = 'scripts/lite-podman'
 RELEASE = 'blue'
+ROOTLESS = ['--set-string', 'runtimeMode=rootless']
 REMOTE = ['--set', 'externalDatabase.host=db.example.org,externalDatabase.verifiedTLS=true',
           '--set-string', 'images.api=registry.example.org/manager@sha256:' + '1' * 64]
 
@@ -88,6 +89,70 @@ class Standalone(unittest.TestCase):
                 self.assertEqual(env['DB_SSLMODE'], 'verify-full')
                 self.assertEqual(env['DB_SSLROOTCERT'], 'system')
 
+    def test_runtime_profiles_preserve_workloads(self):
+        helper = runpy.run_path(HELPER)
+        for db in ([], REMOTE):
+            baseline = render(*db)
+            rootless = render(*db, *ROOTLESS)
+            self.contract(rootless)
+            for docs, mode in ((baseline, 'rootful'), (rootless, 'rootless')):
+                for doc in docs:
+                    if doc['kind'] == 'Pod':
+                        labels = doc['metadata']['labels']
+                        self.assertEqual(labels.pop(helper['RUNTIME']), mode)
+                        labels.pop(helper['LABEL'])
+            self.assertEqual(baseline, rootless)
+
+    def test_runtime_mismatch_stops_before_store_access(self):
+        helper = runpy.run_path(HELPER)
+        for args, mode, rootless in (([], 'rootful', 'true'), (ROOTLESS, 'rootless', 'false')):
+            with tempfile.TemporaryDirectory() as tmp:
+                render(*args, '--output-dir', tmp)
+                path = Path(tmp) / CHART.name / 'templates'
+                for action in ('preflight', 'up', 'ready', 'down'):
+                    podman = Mock(side_effect=[SimpleNamespace(stdout='6.2.1'),
+                                              SimpleNamespace(stdout='false netavark ' + rootless)])
+                    with self.subTest(mode=mode, action=action), patch('sys.argv', [HELPER, action, str(path)]), \
+                            patch.dict(helper['main'].__globals__, podman=podman):
+                        with self.assertRaisesRegex(ValueError, f'render requires {mode} Podman'):
+                            helper['main']()
+                    self.assertEqual([call.args[0] for call in podman.call_args_list], ['version', 'info'])
+                    self.assertIn('.Host.Security.Rootless', podman.call_args.args[-1])
+
+    def test_engine_runtime_identity(self):
+        check = runpy.run_path(HELPER)['require_local']
+        for info, expected, error in [('false netavark false', 'rootful', None),
+                                      ('false netavark true', 'rootless', None),
+                                      ('true netavark false', 'rootful', 'local Podman'),
+                                      ('false netavark', 'rootful', 'cannot determine'),
+                                      ('false netavark unknown', 'rootless', 'cannot determine')]:
+            engine = Mock(side_effect=[SimpleNamespace(stdout='5.7.0'), SimpleNamespace(stdout=info)])
+            with self.subTest(info=info), patch.dict(check.__globals__, podman=engine):
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        check(expected)
+                else:
+                    check(expected)
+
+    def test_refuse_missing_or_mixed_runtime_labels(self):
+        helper = runpy.run_path(HELPER)
+        with tempfile.TemporaryDirectory() as tmp:
+            render('--output-dir', tmp)
+            path = Path(tmp) / CHART.name / 'templates'
+            for file, value in [('feed.yaml', 'rootless'), ('api.yaml', None)]:
+                manifest = path / file
+                original = manifest.read_text()
+                doc = yaml.safe_load(original)
+                labels = doc['metadata']['labels']
+                if value:
+                    labels[helper['RUNTIME']] = value
+                else:
+                    del labels[helper['RUNTIME']]
+                manifest.write_text(yaml.safe_dump(doc))
+                with self.assertRaisesRegex(ValueError, 'runtime mode'):
+                    helper['load'](path)
+                manifest.write_text(original)
+
     def test_scanner_storage_and_entrypoint(self):
         names = set()
         for release in ('blue', 'green'):
@@ -148,6 +213,7 @@ class Standalone(unittest.TestCase):
     def test_reject_unsupported_inputs(self):
         for value in ('externalDatabase.host=db.svc.cluster.local', 'externalDatabase.host=db.example.org',
                       'externalDatabase.host=db.example.org,externalDatabase.verifiedTLS=true',
+                      'runtimeMode=mixed', 'runtimeMode=true', 'runtimeMode=null',
                       'uiPort=80', 'uiPort=65536', 'images.feed=feed:latest', 'password=plaintext'):
             with self.subTest(value=value):
                 render('--set', value, success=False)
@@ -214,7 +280,7 @@ class Standalone(unittest.TestCase):
                 helper['load'](Path(tmp) / CHART.name / 'templates')
 
     def test_file_layout_and_quadlets(self):
-        for args, count in [([], 6), (REMOTE, 5)]:
+        for args, count in [([], 6), (REMOTE, 5), (ROOTLESS, 6), (ROOTLESS + REMOTE, 5)]:
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 render(*args, '--output-dir', root)
@@ -226,6 +292,8 @@ class Standalone(unittest.TestCase):
                 self.assertEqual('blue-db.service' in api, count == 6)
                 self.assertIn('KubeDownForce=false', api)
                 self.assertIn('Network=blue-net', api)
+                for unit in units.glob('*.kube'):
+                    self.assertIn(f'ExecStartPre={Path(HELPER).resolve()} preflight {manifests}', unit.read_text())
                 self.assertIn('ExecStartPost=', api)
                 self.assertIn('After=blue-api.service', (units / 'blue-ui.kube').read_text())
 

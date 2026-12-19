@@ -168,7 +168,9 @@ def test(root):
 if __name__ == '__main__':
     if sys.argv[1:] != ['--disposable-vm']:
         sys.exit('Requires an isolated, disposable VM. See charts/gvm-lite-podman/README.md.')
-    if run('podman', 'info', '--format', '{{.Host.ServiceIsRemote}}', capture_output=True).stdout.strip() != 'false':
-        sys.exit('Refusing to use a remote Podman service')
+    fields = '{{.Host.ServiceIsRemote}} {{.Host.NetworkBackend}} {{.Host.Security.Rootless}}'
+    if run('podman', 'info', '--format', fields, capture_output=True).stdout.split() != ['false', 'netavark', 'false']:
+        sys.exit('Requires local rootful Podman with Netavark')
+    run('podman', '--version')
     with TemporaryDirectory() as directory:
         test(Path(directory))

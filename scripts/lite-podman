@@ -21,6 +21,7 @@ FILES = {'db': 'postgres', 'feed': 'feed', 'scanner': 'scanner',
 DEPENDENCIES = {'scanner': ['feed'], 'renderer': ['feed'],
                 'api': ['db', 'scanner', 'renderer'], 'ui': ['api']}
 LABEL = 'io.greenbone.lite.instance'
+RUNTIME = 'io.greenbone.lite.runtime'
 API_PATH = '/api/public/documentation/index.html'
 MAX_VTS_BYTES = 32 * 1024 * 1024
 
@@ -47,7 +48,12 @@ def load(directory):
     if not re.fullmatch(r'[a-z][a-z0-9-]{0,38}[a-z0-9]', release):
         raise ValueError('invalid release name')
     instance = pods['api']['metadata']['labels'][LABEL]
+    runtime = pods['api']['metadata']['labels'].get(RUNTIME)
+    if runtime not in ('rootless', 'rootful'):
+        raise ValueError('missing or invalid runtime mode; use the helper matching the saved render')
     for role, pod in pods.items():
+        if pod['metadata']['labels'].get(RUNTIME) != runtime:
+            raise ValueError('mixed runtime modes; render into a fresh directory')
         if pod['metadata']['labels'][LABEL] != instance:
             raise ValueError('mixed configuration; render into a fresh directory')
         if pod['metadata']['name'] != f'{release}-{role}':
@@ -58,16 +64,21 @@ def load(directory):
     return release, files, pods
 
 
-def require_local():
+def require_local(expected):
     if platform.system() != 'Linux' or platform.machine() != 'x86_64':
         raise ValueError('the default image set requires Linux x86-64')
     version = podman('version', '--format', '{{.Client.Version}}', capture=True).stdout
     if tuple(map(int, version.strip().split('-')[0].split('.')[:3])) < (5, 4, 2):
         raise ValueError('requires Podman 5.4.2 or newer')
-    info = podman('info', '--format', '{{.Host.ServiceIsRemote}} {{.Host.NetworkBackend}}',
-                  capture=True).stdout.strip()
-    if info != 'false netavark':
+    fields = '{{.Host.ServiceIsRemote}} {{.Host.NetworkBackend}} {{.Host.Security.Rootless}}'
+    info = podman('info', '--format', fields, capture=True).stdout.split()
+    if info[:2] != ['false', 'netavark']:
         raise ValueError('requires local Podman with Netavark, not a remote service')
+    if len(info) != 3 or info[2] not in ('true', 'false'):
+        raise ValueError('cannot determine Podman runtime mode')
+    actual = 'rootless' if info[2] == 'true' else 'rootful'
+    if actual != expected:
+        raise ValueError(f'render requires {expected} Podman; refusing the {actual} store')
 
 
 def preflight(network, pods):
@@ -226,7 +237,7 @@ def main():
         if not args.output:
             parser.error('quadlet requires --output')
         return quadlets(directory, args.output, release, network, files, args.timeout)
-    require_local()
+    require_local(pods['api']['metadata']['labels'][RUNTIME])
     present = existing(pods)
     if args.action == 'down':
         # Shutdown must still work when dependencies or secrets are unavailable.
