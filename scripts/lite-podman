@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Greenbone AG
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Operate one trusted, immutable Helm render. No persistent controller or shell eval."""
+
+import argparse
+import json
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import time
+
+import yaml
+
+
+# An order, not a claim that the dependencies are ready. ready() is also used by Quadlet.
+FILES = {'db': 'postgres', 'feed': 'feed', 'scanner': 'scanner',
+         'renderer': 'renderer', 'api': 'api', 'ui': 'ui'}
+DEPENDENCIES = {'scanner': ['feed'], 'renderer': ['feed'],
+                'api': ['db', 'scanner', 'renderer'], 'ui': ['api']}
+LABEL = 'io.greenbone.lite.instance'
+RUNTIME = 'io.greenbone.lite.runtime'
+API_PATH = '/api/public/documentation/index.html'
+MAX_VTS_BYTES = 32 * 1024 * 1024
+
+
+def podman(*args, timeout=600, capture=False, check=True):
+    return subprocess.run(['podman', *args], check=check, timeout=timeout, text=True,
+                          stdout=subprocess.PIPE if capture else None)
+
+
+def load(directory):
+    # A single output directory per render prevents an old postgres.yaml surviving
+    # an upgrade to an external DB. Reject inconsistent sets before running anything.
+    files, pods = {}, {}
+    for role, filename in FILES.items():
+        path = directory / (filename + '.yaml')
+        if role == 'db' and not path.exists():
+            continue
+        docs = [doc for doc in yaml.safe_load_all(path.read_text()) if doc]
+        if any(doc['kind'] not in ('ConfigMap', 'Pod') for doc in docs):
+            raise ValueError(f'unexpected resource in {path}')
+        pods[role], = [doc for doc in docs if doc['kind'] == 'Pod']
+        files[role] = path
+    release = pods['api']['metadata']['name'].removesuffix('-api')
+    if not re.fullmatch(r'[a-z][a-z0-9-]{0,38}[a-z0-9]', release):
+        raise ValueError('invalid release name')
+    instance = pods['api']['metadata']['labels'][LABEL]
+    runtime = pods['api']['metadata']['labels'].get(RUNTIME)
+    if runtime not in ('rootless', 'rootful'):
+        raise ValueError('missing or invalid runtime mode; use the helper matching the saved render')
+    for role, pod in pods.items():
+        if pod['metadata']['labels'].get(RUNTIME) != runtime:
+            raise ValueError('mixed runtime modes; render into a fresh directory')
+        if pod['metadata']['labels'][LABEL] != instance:
+            raise ValueError('mixed configuration; render into a fresh directory')
+        if pod['metadata']['name'] != f'{release}-{role}':
+            raise ValueError(f'wrong release or role in {files[role]}')
+    env = {v['name']: v.get('value') for v in pods['api']['spec']['containers'][0]['env']}
+    if ('db' in pods) != (env['DB_HOST'] == release + '-db'):
+        raise ValueError('inconsistent DB mode; render into a fresh directory')
+    return release, files, pods
+
+
+def require_local(expected):
+    if platform.system() != 'Linux' or platform.machine() != 'x86_64':
+        raise ValueError('the default image set requires Linux x86-64')
+    version = podman('version', '--format', '{{.Client.Version}}', capture=True).stdout
+    if tuple(map(int, version.strip().split('-')[0].split('.')[:3])) < (5, 4, 2):
+        raise ValueError('requires Podman 5.4.2 or newer')
+    fields = '{{.Host.ServiceIsRemote}} {{.Host.NetworkBackend}} {{.Host.Security.Rootless}}'
+    info = podman('info', '--format', fields, capture=True).stdout.split()
+    if info[:2] != ['false', 'netavark']:
+        raise ValueError('requires local Podman with Netavark, not a remote service')
+    if len(info) != 3 or info[2] not in ('true', 'false'):
+        raise ValueError('cannot determine Podman runtime mode')
+    actual = 'rootless' if info[2] == 'true' else 'rootful'
+    if actual != expected:
+        raise ValueError(f'render requires {expected} Podman; refusing the {actual} store')
+
+
+def preflight(network, pods):
+    dns = podman('network', 'inspect', network, '--format', '{{.Driver}} {{.DNSEnabled}}',
+                 capture=True).stdout.strip()
+    if dns != 'bridge true':
+        raise ValueError(f'{network} must be a dedicated DNS-enabled bridge')
+    keys = {}
+    for pod in pods.values():
+        for entry in pod['spec']['containers'][0].get('env', []):
+            if 'valueFrom' in entry:
+                ref = entry['valueFrom']['secretKeyRef']
+                keys.setdefault(ref['name'], set()).add(ref['key'])
+    for name, required in sorted(keys.items()):
+        if podman('secret', 'exists', name, check=False).returncode:
+            raise ValueError(f'missing Podman secret: {name}')
+        # Require our documented JSON stringData format. Never put payloads in
+        # arguments, logs, on disk or in an exception message.
+        try:
+            raw = podman('secret', 'inspect', '--showsecret', '--format', '{{.SecretData}}',
+                         name, capture=True).stdout
+            fields = json.loads(raw)['stringData']
+            for key in required:
+                if not isinstance(fields[key], str) or not fields[key].strip():
+                    raise ValueError
+        except (KeyError, ValueError, TypeError):
+            raise ValueError(f'invalid or incomplete stringData in {name}') from None
+
+
+def existing(pods):
+    found = set()
+    for role, pod in pods.items():
+        name = pod['metadata']['name']
+        status = podman('pod', 'exists', name, check=False).returncode
+        if status == 1:
+            continue
+        if status != 0:
+            raise ValueError(f'cannot check pod {name}')
+        label = podman('pod', 'inspect', '--format', '{{index .Labels "io.greenbone.lite.instance"}}',
+                       name, capture=True).stdout.strip()
+        if label != pod['metadata']['labels'][LABEL]:
+            raise ValueError(f'{name} belongs to a different deployment; use its saved render')
+        found.add(role)
+    return found
+
+
+def probe(role, release, network, pods):
+    name = f'{release}-{role}-{role}'
+    if role == 'db':
+        # The temporary init server accepts socket connections before SQL bootstrap.
+        return ['exec', name, 'sh', '-ec',
+                'export PGPASSWORD="$LITE_DB_PASSWORD"; '
+                'exec psql -X -h 127.0.0.1 -U gvmd -d gvmd -c "SELECT 1"']
+    if role == 'feed':
+        return ['exec', '--user', '100:999', name, 'sh', '-ec', '''
+            plugins=/var/lib/openvas/plugins
+            test -f "$plugins/.feedsync_ready"
+            test -n "$(find "$plugins" -name '*.nasl' -readable -size +0c -print -quit)"
+            # Absent metadata permits the API's fallback; unreadable metadata does not.
+            if test -e "$plugins/vt-metadata.json"; then
+                test -r "$plugins/vt-metadata.json" && test -s "$plugins/vt-metadata.json" || exit 1
+            fi
+            data=/var/lib/gvm/data-objects/gvmd
+            for dir in /var/lib/notus/products "$data/report-formats" "$data/scan-configs" "$data/port-lists"; do
+                test -n "$(find "$dir" -type f -readable -size +0c -print -quit)"
+            done
+        ''']
+    if role == 'ui':
+        return ['exec', name, 'sh', '-ec', 'wget -qO /dev/null http://127.0.0.1/healthz && '
+                f'wget -qO /dev/null http://127.0.0.1{API_PATH}']
+    # Probe through pod DNS. Do not assume that the service images include a shell or curl.
+    busybox = pods['feed']['spec']['initContainers'][0]['image']
+    client = ['run', '--pull=never', '--rm', '--network', network, '--cap-drop=all', busybox]
+    if role == 'scanner':
+        # A healthy HTTP listener can still return 503 or an empty VT catalog.
+        # Limit stdout even if a broken endpoint never finishes the response.
+        return [*client, 'sh', '-ec', '''
+            set -o pipefail
+            wget -T 4 -qO /dev/null "$1/health/ready"
+            wget -T 8 -qO - "$1/vts" | head -c "$2"
+        ''', 'check-scanner', f'http://{release}-scanner:3001', str(MAX_VTS_BYTES + 1)]
+    target = {'renderer': '8084/health/ready', 'api': '8082' + API_PATH}[role]
+    return [*client, 'wget', '-T', '4', '-qO', '/dev/null', f'http://{release}-{role}:{target}']
+
+
+def populated_vts(body):
+    if len(body) > MAX_VTS_BYTES:
+        return False
+    try:
+        ids = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(ids, list) and bool(ids) and all(isinstance(i, str) and i.strip() for i in ids)
+
+
+def ready(role, release, network, pods, seconds):
+    command = ['podman', *probe(role, release, network, pods)]
+    print(f'Waiting for {release}-{role} (up to {seconds}s)', flush=True)
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            result = subprocess.run(command, timeout=min(15, max(0.1, deadline - time.monotonic())),
+                                    stdout=subprocess.PIPE if role == 'scanner' else subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            if result.returncode == 0 and (role != 'scanner' or populated_vts(result.stdout)):
+                return
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(min(3, max(0, deadline - time.monotonic())))
+    raise ValueError(f'{release}-{role} not ready; inspect podman logs {release}-{role}-{role}')
+
+
+def quadlets(directory, output, release, network, files, seconds):
+    helper = Path(__file__).resolve()
+    if not all(re.fullmatch(r'/[A-Za-z0-9_./-]+', str(p)) for p in (directory, helper)):
+        raise ValueError('use simple absolute paths for Quadlet files and helper')
+    output.mkdir(parents=True, exist_ok=False)
+    for role, manifest in files.items():
+        deps = ' '.join(f'{release}-{d}.service' for d in DEPENDENCIES.get(role, []) if d in files)
+        ordering = f'Requires={deps}\nAfter={deps}\nPartOf={deps}\n' if deps else ''
+        (output / f'{release}-{role}.kube').write_text(f'''[Unit]
+Description=Lite {release} {role}
+{ordering}
+[Kube]
+Yaml={manifest}
+Network={network}
+KubeDownForce=false
+ExitCodePropagation=any
+
+[Service]
+ExecStartPre={helper} preflight {directory}
+ExecStartPost={helper} ready {directory} --role {role} --timeout {seconds}
+TimeoutStartSec={seconds + 600}
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target
+''')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['preflight', 'up', 'down', 'ready', 'quadlet'])
+    parser.add_argument('directory', type=Path, help='saved gvm-lite-podman/templates directory')
+    parser.add_argument('--role', choices=FILES, help='check a single component with ready')
+    parser.add_argument('--timeout', type=int, default=900, help='readiness timeout per stage in seconds')
+    parser.add_argument('--output', type=Path, help='new staging directory for generated .kube units')
+    args = parser.parse_args()
+    if args.timeout < 1:
+        parser.error('timeout must be positive')
+    directory = args.directory.resolve()
+    release, files, pods = load(directory)
+    network = release + '-net'
+    if args.action == 'quadlet':
+        if not args.output:
+            parser.error('quadlet requires --output')
+        return quadlets(directory, args.output, release, network, files, args.timeout)
+    require_local(pods['api']['metadata']['labels'][RUNTIME])
+    present = existing(pods)
+    if args.action == 'down':
+        # Shutdown must still work when dependencies or secrets are unavailable.
+        for role in reversed(files):
+            if role in present:
+                podman('kube', 'down', files[role])
+        return
+    preflight(network, pods)
+    if args.action == 'preflight':
+        return
+    if args.role and (args.action != 'ready' or args.role not in files):
+        parser.error('specify an enabled role with ready only')
+    for role in ([args.role] if args.role else files):
+        if args.action == 'up' and role not in present:
+            podman('kube', 'play', '--network', network, files[role])
+        ready(role, release, network, pods, args.timeout)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, KeyError, yaml.YAMLError, subprocess.SubprocessError) as error:
+        sys.exit(f'lite-podman: {error}')

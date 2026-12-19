@@ -1,0 +1,37 @@
+{{/*
+SPDX-FileCopyrightText: 2026 Greenbone AG
+SPDX-License-Identifier: AGPL-3.0-only
+*/}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ .Release.Name }}-feed
+  labels:
+    {{- include "lite.podLabels" . | nindent 4 }}
+spec:
+  restartPolicy: Never
+  initContainers:
+    - name: prepare-feed
+      image: {{ .Values.images.init }}
+      command:
+        - sh
+        - -ec
+        - |
+          mkdir -p /var/lib/notus/products
+          for dir in /var/lib/openvas/plugins /var/lib/notus /var/lib/notus/products /var/lib/gvm; do
+            chown 999:999 "$dir"
+            chmod 0750 "$dir"
+          done
+      volumeMounts: &feedMounts
+        - {name: plugins, mountPath: /var/lib/openvas/plugins}
+        - {name: notus, mountPath: /var/lib/notus}
+        - {name: gvm, mountPath: /var/lib/gvm}
+  containers:
+    - name: feed
+      image: {{ .Values.images.feed }}
+      env:
+        - {name: TZ, value: UTC}
+        - {name: RSYNC_TMP, value: /tmp}
+      volumeMounts: *feedMounts
+  volumes:
+    {{- include "lite.feedVolumes" . | nindent 4 }}

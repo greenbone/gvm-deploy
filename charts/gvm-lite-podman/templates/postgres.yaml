@@ -1,0 +1,44 @@
+{{/*
+SPDX-FileCopyrightText: 2026 Greenbone AG
+SPDX-License-Identifier: AGPL-3.0-only
+*/}}
+{{- if not .Values.externalDatabase.host }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-db-init
+data:
+  # Executed by the official postgres image on an empty data directory only.
+  # The API receives a database owner role, never the cluster superuser password.
+  01-lite.sql: |
+    \getenv app_password LITE_DB_PASSWORD
+    CREATE ROLE gvmd LOGIN PASSWORD :'app_password';
+    CREATE DATABASE gvmd OWNER gvmd;
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ .Release.Name }}-db
+  labels:
+    {{- include "lite.podLabels" . | nindent 4 }}
+spec:
+  restartPolicy: Never
+  containers:
+    - name: db
+      image: {{ .Values.images.postgres }}
+      env:
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef: {name: {{ .Release.Name }}-postgres, key: POSTGRES_PASSWORD}
+        - name: LITE_DB_PASSWORD
+          valueFrom:
+            secretKeyRef: {name: {{ .Release.Name }}-db-password, key: DB_PASSWORD}
+      volumeMounts:
+        - {name: postgres, mountPath: /var/lib/postgresql/data}
+        - {name: bootstrap, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
+  volumes:
+    - name: postgres
+      persistentVolumeClaim: {claimName: {{ .Release.Name }}-postgres-data}
+    - name: bootstrap
+      configMap: {name: {{ .Release.Name }}-db-init}
+{{- end }}

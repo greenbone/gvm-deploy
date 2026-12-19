@@ -1,0 +1,75 @@
+{{/*
+SPDX-FileCopyrightText: 2026 Greenbone AG
+SPDX-License-Identifier: AGPL-3.0-only
+*/}}
+{{- $db := .Values.externalDatabase -}}
+{{- if and $db.host (or (not $db.verifiedTLS) (hasSuffix "@sha256:67313a87d178d5043439bcc12fc10ec4cf3bcd64e0cb250a6fa56f5aca7166c2" .Values.images.api)) -}}
+{{- fail "external database requires a different API image with verified TLS in both /migrate and /api and externalDatabase.verifiedTLS=true" -}}
+{{- end -}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "lite.release" . }}-api
+  labels:
+    {{- include "lite.podLabels" . | nindent 4 }}
+spec:
+  restartPolicy: Never
+  initContainers:
+    - name: prepare-exports
+      image: {{ .Values.images.init }}
+      command: [sh, -ec, 'chown 100:999 /exports; chmod 0700 /exports']
+      volumeMounts:
+        - {name: exports, mountPath: /exports}
+  containers:
+    - name: api
+      image: {{ .Values.images.api }}
+      # Fail closed on migration errors rather than just checking the HTTP port.
+      command: [/bin/sh, -ec, '/migrate up && exec /api']
+      securityContext:
+        runAsUser: 100
+        runAsGroup: 999
+        allowPrivilegeEscalation: false
+      env:
+        {{- if $db.host }}
+        - {name: DB_HOST, value: {{ $db.host | quote }}}
+        - {name: DB_PORT, value: {{ $db.port | quote }}}
+        - {name: DB_USER, value: {{ $db.user | quote }}}
+        - {name: DB_NAME, value: {{ $db.database | quote }}}
+        - {name: DB_SSLMODE, value: verify-full}
+        - {name: DB_SSLROOTCERT, value: system}
+        {{- else }}
+        - {name: DB_HOST, value: {{ .Release.Name }}-db}
+        - {name: DB_PORT, value: "5432"}
+        - {name: DB_USER, value: gvmd}
+        - {name: DB_NAME, value: gvmd}
+        {{- end }}
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef: {name: {{ .Release.Name }}-db-password, key: DB_PASSWORD}
+        {{- range $key := list "ADMIN_PASSWORD" "JWT_SECRET" "CREDENTIAL_ENCRYPTION_KEY" }}
+        - name: {{ $key }}
+          valueFrom:
+            secretKeyRef: {name: {{ $.Release.Name }}-api-keys, key: {{ $key }}}
+        {{- end }}
+        - {name: SERVER_PORT, value: "8082"}
+        - {name: RUNNING_ENV, value: docker}
+        - {name: COOKIE_SECURE, value: {{ .Values.secureCookies | quote }}}
+        - {name: SCANNER_HOST, value: {{ .Release.Name }}-scanner}
+        - {name: SCANNER_PORT, value: "3001"}
+        - {name: GVMR_ENABLED, value: "1"}
+        - {name: GVMR_HOST, value: {{ .Release.Name }}-renderer}
+        - {name: GVMR_PORT, value: "8084"}
+        {{- include "lite.rendererAuth" . | nindent 8 }}
+        - {name: FEED_VT_METADATA_PATH, value: /var/lib/openvas/plugins/vt-metadata.json}
+        - {name: FEED_XML_SCAN_CONFIG_DIR, value: /var/lib/gvm/data-objects/gvmd/scan-configs}
+        - {name: FEED_XML_PORT_LIST_DIR, value: /var/lib/gvm/data-objects/gvmd/port-lists}
+        - {name: EXPORT_DIR, value: /tmp/gvmd-lite/exports}
+      volumeMounts:
+        - {name: plugins, mountPath: /var/lib/openvas/plugins, readOnly: true}
+        - {name: notus, mountPath: /var/lib/notus, readOnly: true}
+        - {name: gvm, mountPath: /var/lib/gvm, readOnly: true}
+        - {name: exports, mountPath: /tmp/gvmd-lite/exports}
+  volumes:
+    {{- include "lite.feedVolumes" . | nindent 4 }}
+    - name: exports
+      persistentVolumeClaim: {claimName: {{ .Release.Name }}-exports}

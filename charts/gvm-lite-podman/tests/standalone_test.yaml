@@ -1,0 +1,81 @@
+# SPDX-FileCopyrightText: 2026 Greenbone AG
+# SPDX-License-Identifier: AGPL-3.0-only
+suite: Podman service and storage contracts
+release:
+  name: blue
+templates:
+  - templates/api.yaml
+  - templates/ui.yaml
+  - templates/postgres.yaml
+  - templates/scanner.yaml
+  - templates/feed.yaml
+  - templates/renderer.yaml
+tests:
+  - it: only publishes the UI on IPv4 loopback
+    template: templates/ui.yaml
+    set:
+      uiPort: 18080
+    asserts:
+      - equal:
+          path: spec.containers[0].ports
+          value:
+            - {containerPort: 80, hostIP: 127.0.0.1, hostPort: 18080}
+      - contains:
+          path: spec.containers[0].env
+          content: {name: BACKEND_ORIGIN, value: "http://blue-api:8082"}
+  - it: connects to the local DB, scanner and renderer by pod name
+    template: templates/api.yaml
+    asserts:
+      - contains:
+          path: spec.containers[0].env
+          content: {name: DB_HOST, value: blue-db}
+      - contains:
+          path: spec.containers[0].env
+          content: {name: SCANNER_HOST, value: blue-scanner}
+      - contains:
+          path: spec.containers[0].env
+          content: {name: GVMR_HOST, value: blue-renderer}
+      - contains:
+          path: spec.containers[0].env
+          content: {name: RUNNING_ENV, value: docker}
+      - contains:
+          path: spec.containers[0].env
+          content:
+            name: CREDENTIAL_ENCRYPTION_KEY
+            valueFrom:
+              secretKeyRef: {name: blue-api-keys, key: CREDENTIAL_ENCRYPTION_KEY}
+  - it: keeps local PostgreSQL on a release-specific data volume
+    template: templates/postgres.yaml
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: spec.volumes[0].persistentVolumeClaim.claimName
+          value: blue-postgres-data
+  - it: disables the Redis TCP listener
+    template: templates/scanner.yaml
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: data["redis.conf"]
+          pattern: '(?m)^port 0$'
+  - it: omits the Kubernetes ServiceAccount
+    template: templates/scanner.yaml
+    documentIndex: 1
+    asserts:
+      - notExists:
+          path: spec.serviceAccountName
+  - it: the renderer only reads shared feed data
+    template: templates/renderer.yaml
+    asserts:
+      - contains:
+          path: spec.containers[0].volumeMounts
+          content: {name: gvm, mountPath: /var/lib/gvm, readOnly: true}
+  - it: initializes the feed as the only writer
+    template: templates/feed.yaml
+    asserts:
+      - equal:
+          path: spec.volumes[0].persistentVolumeClaim.claimName
+          value: blue-plugins
+      - equal:
+          path: spec.containers[0].volumeMounts[0].mountPath
+          value: /var/lib/openvas/plugins

@@ -1,0 +1,30 @@
+{{/*
+SPDX-FileCopyrightText: 2026 Greenbone AG
+SPDX-License-Identifier: AGPL-3.0-only
+*/}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ .Release.Name }}-renderer
+  labels:
+    {{- include "lite.podLabels" . | nindent 4 }}
+spec:
+  restartPolicy: Never
+  containers:
+    - name: renderer
+      image: {{ .Values.images.renderer }}
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 999
+        allowPrivilegeEscalation: false
+      env:
+        {{- include "lite.rendererAuth" . | nindent 8 }}
+        - {name: GVMR_PORT, value: "8084"}
+        - {name: GVMR_REPORT_FORMATS_FEED_DIR, value: /var/lib/gvm/data-objects/gvmd/report-formats}
+        - {name: GVMR_WORK_DIR, value: /tmp/gvmr-lite/work}
+        - {name: GVMR_REBUILD_ON_START, value: "true"}
+      volumeMounts:
+        - {name: gvm, mountPath: /var/lib/gvm, readOnly: true}
+  volumes:
+    - name: gvm
+      persistentVolumeClaim: {claimName: {{ .Release.Name }}-gvm}
